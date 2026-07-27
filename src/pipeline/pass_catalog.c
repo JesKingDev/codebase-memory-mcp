@@ -7,6 +7,7 @@
 #include "pipeline/pass_catalog.h"
 #include "pipeline/canon_resource.h"
 #include "foundation/yaml.h"
+#include "graph_buffer/graph_buffer.h"
 #include "store/store.h"
 
 #include <stdbool.h>
@@ -14,6 +15,70 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+
+/* ── Emission sink ────────────────────────────────────────────────
+ * The pass must emit through the SAME mechanism as sibling predump passes
+ * (route-match, decorator_tags, ...): the in-memory graph buffer (gbuf),
+ * which the pipeline dumps to a staging DB and atomic-renames over the
+ * final DB. Writing straight to the store here would be discarded on
+ * re-index, when the freshly-built staging DB replaces the final DB.
+ *
+ * cbm_pass_catalog_run_path (the testable seam used by tests/test_catalog.c)
+ * still writes directly to the store, since it is documented and exercised
+ * as a standalone entry point with no pipeline/gbuf in play. The node/edge
+ * emission logic below is shared between both sinks through this small
+ * vtable so the contract (labels, qualified_name forms, properties_json)
+ * can't drift between the two paths. */
+typedef struct {
+    /* Returns the node's id (<=0 on failure). */
+    int64_t (*upsert_node)(void *sink, const char *label, const char *name, const char *qn,
+                           const char *properties_json);
+    /* Returns the edge's id (<=0 on failure). */
+    int64_t (*insert_edge)(void *sink, int64_t source_id, int64_t target_id, const char *type,
+                           const char *properties_json);
+    void *sink;
+} catalog_emitter_t;
+
+static int64_t gbuf_emit_upsert_node(void *sink, const char *label, const char *name,
+                                     const char *qn, const char *properties_json) {
+    return cbm_gbuf_upsert_node((cbm_gbuf_t *)sink, label, name, qn, "catalog-info.yaml", 0, 0,
+                                properties_json);
+}
+
+static int64_t gbuf_emit_insert_edge(void *sink, int64_t source_id, int64_t target_id,
+                                     const char *type, const char *properties_json) {
+    return cbm_gbuf_insert_edge((cbm_gbuf_t *)sink, source_id, target_id, type, properties_json);
+}
+
+typedef struct {
+    cbm_store_t *store;
+    const char *project;
+} store_sink_t;
+
+static int64_t store_emit_upsert_node(void *sink_, const char *label, const char *name,
+                                      const char *qn, const char *properties_json) {
+    store_sink_t *sink = (store_sink_t *)sink_;
+    cbm_node_t n = {0};
+    n.project = sink->project;
+    n.label = label;
+    n.name = name;
+    n.qualified_name = qn;
+    n.file_path = "catalog-info.yaml";
+    n.properties_json = properties_json;
+    return cbm_store_upsert_node(sink->store, &n);
+}
+
+static int64_t store_emit_insert_edge(void *sink_, int64_t source_id, int64_t target_id,
+                                      const char *type, const char *properties_json) {
+    store_sink_t *sink = (store_sink_t *)sink_;
+    cbm_edge_t e = {0};
+    e.project = sink->project;
+    e.source_id = source_id;
+    e.target_id = target_id;
+    e.type = type;
+    e.properties_json = properties_json;
+    return cbm_store_insert_edge(sink->store, &e);
+}
 
 /* Split a multi-document YAML buffer on lines equal to "---"; call fn per
  * doc. `buf` is mutated in place (temporary NUL splices, restored before
@@ -45,24 +110,17 @@ static int for_each_document(char *buf, int (*fn)(const char *doc, void *ctx), v
 }
 
 /* Upsert the canonical Resource/API node; return its id (<=0 on failure). */
-static int64_t upsert_ref_node(cbm_store_t *s, const char *project, const char *label,
-                               const char *qn, const char *name) {
-    cbm_node_t n = {0};
-    n.project = project;
-    n.label = label;
-    n.name = name;
-    n.qualified_name = qn;
-    n.file_path = "catalog-info.yaml";
-    n.properties_json = "{\"source\":\"catalog\"}";
-    return cbm_store_upsert_node(s, &n);
+static int64_t upsert_ref_node(const catalog_emitter_t *em, const char *label, const char *qn,
+                               const char *name) {
+    return em->upsert_node(em->sink, label, name, qn, "{\"source\":\"catalog\"}");
 }
 
 /* Emit one declared edge (component_id -> ref node) of the given type.
  * ref is one of "resource:ns/name", "api:ns/name", or "component:..."
  * (component refs are v2 — skipped here). Returns 0 on success or on a
- * deliberate skip (malformed/unsupported ref), -1 on a store failure. */
-static int emit_declared(cbm_store_t *s, const char *project, int64_t comp_id,
-                         const char *edge_type, const char *ref) {
+ * deliberate skip (malformed/unsupported ref), -1 on an emit failure. */
+static int emit_declared(const catalog_emitter_t *em, int64_t comp_id, const char *edge_type,
+                         const char *ref) {
     const char *body = strchr(ref, ':');
     if (!body) {
         return 0;
@@ -94,7 +152,7 @@ static int emit_declared(cbm_store_t *s, const char *project, int64_t comp_id,
     char qn[160];
     snprintf(qn, sizeof(qn), "__%s__%s", is_api ? "api" : "resource", canon);
 
-    int64_t ref_id = upsert_ref_node(s, project, label, qn, canon);
+    int64_t ref_id = upsert_ref_node(em, label, qn, canon);
     if (ref_id <= 0) {
         return -1;
     }
@@ -103,25 +161,19 @@ static int emit_declared(cbm_store_t *s, const char *project, int64_t comp_id,
     snprintf(props, sizeof(props),
              "{\"source\":\"catalog\",\"declared_ref\":\"%s\",\"canonical_ref\":\"%s\"}", ref,
              canon);
-    cbm_edge_t e = {0};
-    e.project = project;
-    e.source_id = comp_id;
-    e.target_id = ref_id;
-    e.type = edge_type;
-    e.properties_json = props;
-    return cbm_store_insert_edge(s, &e) > 0 ? 0 : -1;
+    return em->insert_edge(em->sink, comp_id, ref_id, edge_type, props) > 0 ? 0 : -1;
 }
 
 /* Emit every ref-list entry at `path` (e.g. "spec.dependsOn") as an edge of
  * `edge_type` from comp_id. Returns 0 on success, -1 if any emit failed. */
-static int emit_ref_list(const cbm_yaml_node_t *root, cbm_store_t *s, const char *project,
-                         int64_t comp_id, const char *path, const char *edge_type) {
+static int emit_ref_list(const cbm_yaml_node_t *root, const catalog_emitter_t *em, int64_t comp_id,
+                         const char *path, const char *edge_type) {
     enum { MAX_REFS = 128 };
     const char *refs[MAX_REFS];
     int n = cbm_yaml_get_str_list(root, path, refs, MAX_REFS);
     int rc = 0;
     for (int i = 0; i < n; i++) {
-        if (refs[i] && emit_declared(s, project, comp_id, edge_type, refs[i]) != 0) {
+        if (refs[i] && emit_declared(em, comp_id, edge_type, refs[i]) != 0) {
             rc = -1;
         }
     }
@@ -129,8 +181,8 @@ static int emit_ref_list(const cbm_yaml_node_t *root, cbm_store_t *s, const char
 }
 
 typedef struct {
-    cbm_store_t *store;
-    const char *project;
+    const catalog_emitter_t *em;
+    const char *project; /* used for the CatalogComponent name/qualified_name */
 } catalog_doc_ctx_t;
 
 /* Per-document handler: only `kind: Component` documents carry the
@@ -164,25 +216,17 @@ static int handle_document(const char *doc, void *vctx) {
      * `project` argument), so it is a correct, deterministic stand-in. */
     char comp_qn[300];
     snprintf(comp_qn, sizeof(comp_qn), "__component__%s", dc->project);
-    cbm_node_t comp = {0};
-    comp.project = dc->project;
-    comp.label = "CatalogComponent";
-    comp.name = dc->project;
-    comp.qualified_name = comp_qn;
-    comp.file_path = "catalog-info.yaml";
-    comp.properties_json = "{\"source\":\"catalog\"}";
-    int64_t comp_id = cbm_store_upsert_node(dc->store, &comp);
+    int64_t comp_id = dc->em->upsert_node(dc->em->sink, "CatalogComponent", dc->project, comp_qn,
+                                         "{\"source\":\"catalog\"}");
     if (comp_id <= 0) {
         cbm_yaml_free(root);
         return -1;
     }
 
     int rc = 0;
-    rc |= emit_ref_list(root, dc->store, dc->project, comp_id, "spec.dependsOn", "DEPENDS_ON");
-    rc |= emit_ref_list(root, dc->store, dc->project, comp_id, "spec.providesApis",
-                       "DECLARES_PROVIDES");
-    rc |= emit_ref_list(root, dc->store, dc->project, comp_id, "spec.consumesApis",
-                       "DECLARES_CONSUMES");
+    rc |= emit_ref_list(root, dc->em, comp_id, "spec.dependsOn", "DEPENDS_ON");
+    rc |= emit_ref_list(root, dc->em, comp_id, "spec.providesApis", "DECLARES_PROVIDES");
+    rc |= emit_ref_list(root, dc->em, comp_id, "spec.consumesApis", "DECLARES_CONSUMES");
 
     cbm_yaml_free(root);
     return rc;
@@ -253,7 +297,10 @@ int cbm_pass_catalog_run_path(const char *project, const char *catalog_path) {
         return -1;
     }
 
-    catalog_doc_ctx_t dc = {.store = store, .project = project};
+    store_sink_t sink = {.store = store, .project = project};
+    catalog_emitter_t em = {
+        .upsert_node = store_emit_upsert_node, .insert_edge = store_emit_insert_edge, .sink = &sink};
+    catalog_doc_ctx_t dc = {.em = &em, .project = project};
     int rc = for_each_document(buf, handle_document, &dc);
 
     cbm_store_close(store);
@@ -261,8 +308,15 @@ int cbm_pass_catalog_run_path(const char *project, const char *catalog_path) {
     return rc;
 }
 
+/* Real pipeline entry point: emits through ctx->gbuf (the SAME in-memory
+ * graph buffer sibling predump passes like route-match write to), so
+ * catalog nodes/edges land in the staging DB and survive the
+ * staging->final atomic rename on re-index. Deliberately does NOT delegate
+ * to cbm_pass_catalog_run_path, which writes straight to the store and
+ * would be discarded when the next index's staging DB replaces the final
+ * DB. */
 void cbm_pass_catalog(cbm_pipeline_ctx_t *ctx) {
-    if (!ctx || !ctx->repo_path || !ctx->project_name) {
+    if (!ctx || !ctx->repo_path || !ctx->project_name || !ctx->gbuf) {
         return;
     }
     char path[4096];
@@ -270,5 +324,17 @@ void cbm_pass_catalog(cbm_pipeline_ctx_t *ctx) {
     if (written <= 0 || (size_t)written >= sizeof(path)) {
         return;
     }
-    (void)cbm_pass_catalog_run_path(ctx->project_name, path);
+
+    bool missing = false;
+    char *buf = slurp_file(path, &missing);
+    if (!buf) {
+        return; /* absent file: no-op, not an error */
+    }
+
+    catalog_emitter_t em = {
+        .upsert_node = gbuf_emit_upsert_node, .insert_edge = gbuf_emit_insert_edge, .sink = ctx->gbuf};
+    catalog_doc_ctx_t dc = {.em = &em, .project = ctx->project_name};
+    (void)for_each_document(buf, handle_document, &dc);
+
+    free(buf);
 }

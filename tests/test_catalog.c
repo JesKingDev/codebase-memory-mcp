@@ -9,6 +9,7 @@
 
 #include "foundation/compat.h"
 #include "pipeline/pass_catalog.h"
+#include "pipeline/pipeline.h"
 #include "store/store.h"
 
 #include <stdio.h>
@@ -245,6 +246,110 @@ TEST(catalog_missing_file_is_noop) {
     PASS();
 }
 
+/* ── Re-index regression: catalog data must survive the real pipeline's
+ * staging DB -> atomic rename ────────────────────────────────────────────
+ *
+ * Before this fix, cbm_pass_catalog wrote CatalogComponent/Resource/API
+ * nodes and DEPENDS_ON/DECLARES_* edges straight to the store at the final
+ * published DB path (cbm_store_upsert_node/cbm_store_insert_edge), unlike
+ * sibling predump passes (route-match et al.) which emit into ctx->gbuf --
+ * the in-memory graph buffer the pipeline dumps to a STAGING db and then
+ * atomic-renames over the final db. A full re-index rebuilds the DB from
+ * gbuf into that staging file and swaps it in, silently discarding any
+ * direct-to-store writes the catalog pass made on the previous run.
+ *
+ * This reproduces the exact full-reindex mechanism used by
+ * pipeline_adr_survives_full_reindex in tests/test_pipeline.c: run the real
+ * pipeline (cbm_pipeline_new/run), which drives predump_catalog through
+ * run_predump_passes exactly as production indexing does, then add enough
+ * files to exceed the incremental threshold so the second run rebuilds the
+ * DB via the staging path, and assert the catalog nodes/edges are still
+ * present afterward. */
+TEST(catalog_survives_full_reindex) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_catalog_reindex_XXXXXX");
+    ASSERT(cbm_mkdtemp(tmp));
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/test.db", tmp);
+
+    char main_path[512];
+    snprintf(main_path, sizeof(main_path), "%s/main.py", tmp);
+    FILE *f = fopen(main_path, "w");
+    ASSERT_NOT_NULL(f);
+    fprintf(f, "def foo():\n    pass\n");
+    fclose(f);
+
+    char catalog_path[512];
+    snprintf(catalog_path, sizeof(catalog_path), "%s/catalog-info.yaml", tmp);
+    f = fopen(catalog_path, "w");
+    ASSERT_NOT_NULL(f);
+    fprintf(f, "kind: Component\n"
+               "spec:\n"
+               "  type: service\n"
+               "  dependsOn:\n"
+               "    - resource:registry-sns/reindex-topic\n"
+               "  providesApis:\n"
+               "    - api:registry-events/reindex-check\n");
+    fclose(f);
+
+    cbm_pipeline_t *p1 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p1);
+    ASSERT_EQ(cbm_pipeline_run(p1), 0);
+    const char *project = cbm_pipeline_project_name(p1);
+    char project_copy[256];
+    snprintf(project_copy, sizeof(project_copy), "%s", project);
+    cbm_pipeline_free(p1);
+
+    /* Sanity: first index produced the catalog node. */
+    cbm_store_t *s1 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s1);
+    cbm_node_t out = {0};
+    ASSERT_EQ(cbm_store_find_node_by_qn(s1, project_copy, "__resource__sns/reindex", &out),
+             CBM_STORE_OK);
+    cbm_node_free_fields(&out);
+    cbm_store_close(s1);
+
+    /* Force a full re-index: add enough files to exceed the incremental
+     * threshold, same technique as pipeline_adr_survives_full_reindex. */
+    for (int i = 0; i < 4; i++) {
+        char extra[512];
+        snprintf(extra, sizeof(extra), "%s/extra%d.py", tmp, i);
+        f = fopen(extra, "w");
+        ASSERT_NOT_NULL(f);
+        fprintf(f, "def g%d():\n    return %d\n", i, i);
+        fclose(f);
+    }
+
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    cbm_pipeline_free(p2);
+
+    /* The catalog node/edge must survive the rebuild. */
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    memset(&out, 0, sizeof(out));
+    ASSERT_EQ(cbm_store_find_node_by_qn(s2, project_copy, "__resource__sns/reindex", &out),
+             CBM_STORE_OK);
+    ASSERT_STR_EQ(out.label, "Resource");
+    cbm_node_free_fields(&out);
+
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    ASSERT_EQ(
+        cbm_store_find_edges_by_type(s2, project_copy, "DEPENDS_ON", &edges, &count),
+        CBM_STORE_OK);
+    ASSERT_EQ(1, count);
+    ASSERT(edges[0].properties_json &&
+          strstr(edges[0].properties_json, "\"source\":\"catalog\""));
+    cbm_store_free_edges(edges, count);
+
+    cbm_store_close(s2);
+    th_rmtree(tmp);
+    PASS();
+}
+
 void suite_catalog(void);
 void suite_catalog(void) {
     RUN_TEST(catalog_emits_declared_edges);
@@ -253,4 +358,5 @@ void suite_catalog(void) {
     RUN_TEST(catalog_multi_document_trailing_separator_no_final_newline);
     RUN_TEST(catalog_component_ref_skipped);
     RUN_TEST(catalog_missing_file_is_noop);
+    RUN_TEST(catalog_survives_full_reindex);
 }
