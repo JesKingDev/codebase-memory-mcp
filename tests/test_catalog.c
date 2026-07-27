@@ -1,0 +1,256 @@
+/*
+ * test_catalog.c — predump_catalog: ingesting catalog-info.yaml into the
+ * graph store. Covers the multi-document splitter (the fragile part, per
+ * task-2-brief.md) and the Resource/API/DEPENDS_ON/DECLARES_* node+edge
+ * contract, PURE-RULE canonicalization only (no resources.yaml alias table).
+ */
+#include "test_framework.h"
+#include "test_helpers.h"
+
+#include "foundation/compat.h"
+#include "pipeline/pass_catalog.h"
+#include "store/store.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ── Fixture: isolated CBM_CACHE_DIR + a catalog-info.yaml on disk ──────── */
+
+typedef struct {
+    char cache[256];
+    char *saved_cache;
+    char project[64];
+    char catalog_path[300];
+} catalog_fixture_t;
+
+static bool catalog_fixture_begin_named(catalog_fixture_t *fx, const char *project,
+                                        const char *yaml) {
+    memset(fx, 0, sizeof(*fx));
+    const char *saved = getenv("CBM_CACHE_DIR");
+    if (saved) {
+        fx->saved_cache = strdup(saved);
+        if (!fx->saved_cache) {
+            return false;
+        }
+    }
+    snprintf(fx->cache, sizeof(fx->cache), "/tmp/cbm-catalog-XXXXXX");
+    if (!cbm_mkdtemp(fx->cache) || cbm_setenv("CBM_CACHE_DIR", fx->cache, 1) != 0) {
+        return false;
+    }
+    snprintf(fx->project, sizeof(fx->project), "%s", project);
+    snprintf(fx->catalog_path, sizeof(fx->catalog_path), "%s/catalog-info.yaml", fx->cache);
+
+    if (yaml) {
+        FILE *f = fopen(fx->catalog_path, "wb");
+        if (!f) {
+            return false;
+        }
+        size_t len = strlen(yaml);
+        bool ok = fwrite(yaml, 1, len, f) == len;
+        fclose(f);
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool catalog_fixture_begin(catalog_fixture_t *fx, const char *yaml) {
+    return catalog_fixture_begin_named(fx, "catalog-test-proj", yaml);
+}
+
+static void catalog_fixture_end(catalog_fixture_t *fx) {
+    if (fx->saved_cache) {
+        (void)cbm_setenv("CBM_CACHE_DIR", fx->saved_cache, 1);
+    } else {
+        (void)cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    if (fx->cache[0]) {
+        th_rmtree(fx->cache);
+    }
+    free(fx->saved_cache);
+    memset(fx, 0, sizeof(*fx));
+}
+
+/* 1 if a node with (label, qualified_name) exists in the project's store, 0
+ * if not found, -1 on a store error. */
+static int catalog_count_nodes(catalog_fixture_t *fx, const char *label, const char *qn) {
+    cbm_store_t *s = cbm_store_open(fx->project);
+    if (!s) {
+        return -1;
+    }
+    cbm_node_t out;
+    int rc = cbm_store_find_node_by_qn(s, fx->project, qn, &out);
+    int result = 0;
+    if (rc == CBM_STORE_OK) {
+        result = (out.label && strcmp(out.label, label) == 0) ? 1 : 0;
+        cbm_node_free_fields(&out);
+    }
+    cbm_store_close(s);
+    return result;
+}
+
+/* Count edges of `type` anywhere in the project's store. */
+static int catalog_count_edges(catalog_fixture_t *fx, const char *type) {
+    cbm_store_t *s = cbm_store_open(fx->project);
+    if (!s) {
+        return -1;
+    }
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    int rc = cbm_store_find_edges_by_type(s, fx->project, type, &edges, &count);
+    if (rc != CBM_STORE_OK) {
+        cbm_store_close(s);
+        return -1;
+    }
+    /* Every edge this pass writes must carry source:catalog. */
+    for (int i = 0; i < count; i++) {
+        if (!edges[i].properties_json || !strstr(edges[i].properties_json, "\"source\":\"catalog\"")) {
+            cbm_store_free_edges(edges, count);
+            cbm_store_close(s);
+            return -1;
+        }
+    }
+    cbm_store_free_edges(edges, count);
+    cbm_store_close(s);
+    return count;
+}
+
+/* ── Tests ───────────────────────────────────────────────────────────── */
+
+TEST(catalog_emits_declared_edges) {
+    const char *yaml = "kind: Component\n"
+                       "metadata:\n"
+                       "  annotations:\n"
+                       "    github.com/project-slug: tkww/lambda-reg-data-sync\n"
+                       "spec:\n"
+                       "  type: service\n"
+                       "  dependsOn:\n"
+                       "    - resource:registry-sns/data-sync-topic\n"
+                       "  providesApis:\n"
+                       "    - api:registry-events/data-sync\n";
+    catalog_fixture_t fx;
+    ASSERT(catalog_fixture_begin(&fx, yaml));
+
+    ASSERT_EQ(0, cbm_pass_catalog_run_path(fx.project, fx.catalog_path));
+
+    /* one Resource node canonicalized to sns/data-sync */
+    ASSERT_EQ(1, catalog_count_nodes(&fx, "Resource", "__resource__sns/data-sync"));
+    /* one CatalogComponent node keyed by project (see pass_catalog.c's note on
+     * why project-slug comes from the project param, not the annotation). */
+    char comp_qn[128];
+    snprintf(comp_qn, sizeof(comp_qn), "__component__%s", fx.project);
+    ASSERT_EQ(1, catalog_count_nodes(&fx, "CatalogComponent", comp_qn));
+
+    ASSERT_EQ(1, catalog_count_edges(&fx, "DEPENDS_ON"));
+    ASSERT_EQ(1, catalog_count_edges(&fx, "DECLARES_PROVIDES"));
+    ASSERT_EQ(0, catalog_count_edges(&fx, "DECLARES_CONSUMES"));
+
+    catalog_fixture_end(&fx);
+    PASS();
+}
+
+TEST(catalog_consumes_apis_edge) {
+    const char *yaml = "kind: Component\n"
+                       "spec:\n"
+                       "  type: service\n"
+                       "  consumesApis:\n"
+                       "    - api:registry-events/couple-updated\n";
+    catalog_fixture_t fx;
+    ASSERT(catalog_fixture_begin(&fx, yaml));
+
+    ASSERT_EQ(0, cbm_pass_catalog_run_path(fx.project, fx.catalog_path));
+    ASSERT_EQ(1, catalog_count_nodes(&fx, "API", "__api__event/couple-updated"));
+    ASSERT_EQ(1, catalog_count_edges(&fx, "DECLARES_CONSUMES"));
+
+    catalog_fixture_end(&fx);
+    PASS();
+}
+
+/* Multi-document splitter: two Component docs separated by "---", each
+ * contributing its own DEPENDS_ON edge. This is the fragile part per the
+ * brief — cbm_yaml_parse is single-document only, so the pass must split
+ * BEFORE parsing, not rely on the parser to skip document markers itself. */
+TEST(catalog_multi_document_split) {
+    const char *yaml = "kind: Component\n"
+                       "spec:\n"
+                       "  type: service\n"
+                       "  dependsOn:\n"
+                       "    - resource:registry-sqs/order-queue\n"
+                       "---\n"
+                       "kind: API\n"
+                       "spec:\n"
+                       "  type: openapi\n";
+    catalog_fixture_t fx;
+    ASSERT(catalog_fixture_begin(&fx, yaml));
+
+    ASSERT_EQ(0, cbm_pass_catalog_run_path(fx.project, fx.catalog_path));
+    /* second doc is kind: API, not Component -- contributes nothing (v1 only
+     * mints Resource/API nodes as edge targets of a Component's declared
+     * refs, never from a standalone declaration). */
+    ASSERT_EQ(1, catalog_count_nodes(&fx, "Resource", "__resource__sqs/order-queue"));
+    ASSERT_EQ(1, catalog_count_edges(&fx, "DEPENDS_ON"));
+
+    catalog_fixture_end(&fx);
+    PASS();
+}
+
+/* Edge case: a trailing "---" with no following document, and no trailing
+ * newline on the final content line. */
+TEST(catalog_multi_document_trailing_separator_no_final_newline) {
+    const char *yaml = "kind: Component\n"
+                       "spec:\n"
+                       "  type: service\n"
+                       "  dependsOn:\n"
+                       "    - resource:registry-sns/billing-topic\n"
+                       "---";
+    catalog_fixture_t fx;
+    ASSERT(catalog_fixture_begin(&fx, yaml));
+
+    ASSERT_EQ(0, cbm_pass_catalog_run_path(fx.project, fx.catalog_path));
+    ASSERT_EQ(1, catalog_count_nodes(&fx, "Resource", "__resource__sns/billing"));
+    ASSERT_EQ(1, catalog_count_edges(&fx, "DEPENDS_ON"));
+
+    catalog_fixture_end(&fx);
+    PASS();
+}
+
+/* component: refs are v2 — must not mint a node or edge in v1. */
+TEST(catalog_component_ref_skipped) {
+    const char *yaml = "kind: Component\n"
+                       "spec:\n"
+                       "  type: service\n"
+                       "  dependsOn:\n"
+                       "    - component:default/some-other-service\n";
+    catalog_fixture_t fx;
+    ASSERT(catalog_fixture_begin(&fx, yaml));
+
+    ASSERT_EQ(0, cbm_pass_catalog_run_path(fx.project, fx.catalog_path));
+    ASSERT_EQ(0, catalog_count_edges(&fx, "DEPENDS_ON"));
+
+    catalog_fixture_end(&fx);
+    PASS();
+}
+
+/* Absent catalog-info.yaml: no-op, not an error. */
+TEST(catalog_missing_file_is_noop) {
+    catalog_fixture_t fx;
+    ASSERT(catalog_fixture_begin(&fx, NULL));
+
+    ASSERT_EQ(0, cbm_pass_catalog_run_path(fx.project, fx.catalog_path));
+    ASSERT_EQ(0, catalog_count_edges(&fx, "DEPENDS_ON"));
+
+    catalog_fixture_end(&fx);
+    PASS();
+}
+
+void suite_catalog(void);
+void suite_catalog(void) {
+    RUN_TEST(catalog_emits_declared_edges);
+    RUN_TEST(catalog_consumes_apis_edge);
+    RUN_TEST(catalog_multi_document_split);
+    RUN_TEST(catalog_multi_document_trailing_separator_no_final_newline);
+    RUN_TEST(catalog_component_ref_skipped);
+    RUN_TEST(catalog_missing_file_is_noop);
+}

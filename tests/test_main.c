@@ -645,6 +645,7 @@ extern void suite_index_resilience(void);
 extern void suite_fqn(void);
 extern void suite_route_canon(void);
 extern void suite_canon_resource(void);
+extern void suite_catalog(void);
 extern void suite_path_alias(void);
 extern void suite_watcher(void);
 extern void suite_lz4(void);
@@ -896,6 +897,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(fqn);
     RUN_SELECTED_SUITE(route_canon);
     RUN_SELECTED_SUITE(canon_resource);
+    RUN_SELECTED_SUITE(catalog);
     RUN_SELECTED_SUITE(path_alias);
 
     /* Watcher (M10) */
