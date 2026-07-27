@@ -37,6 +37,14 @@ TEST(canon_resource_sns_strips_topic_suffix) {
     PASS();
 }
 
+TEST(canon_resource_sns_datasync_pure_rule) {
+    bool ok;
+    const char *r = canon("registry-sns", "datasync-topic", &ok);
+    ASSERT_TRUE(ok);
+    ASSERT_STR_EQ("sns/datasync", r);
+    PASS();
+}
+
 /* NOTE: task-1-brief.md's parity table also listed
  * canon("registry-sns", "datasync-topic") -> "sns/data-sync", but that case
  * is NOT part of the derive_canon pure-rule parity contract this function
@@ -99,6 +107,7 @@ void suite_canon_resource(void);
 void suite_canon_resource(void) {
     RUN_TEST(canon_resource_sns_basic);
     RUN_TEST(canon_resource_sns_strips_topic_suffix);
+    RUN_TEST(canon_resource_sns_datasync_pure_rule);
     RUN_TEST(canon_resource_sns_strips_env_stage_prefix);
     RUN_TEST(canon_resource_sqs_strips_prod_prefix);
     RUN_TEST(canon_resource_sqs_preserves_dlq);
