@@ -197,6 +197,69 @@ TEST(catalog_multi_document_split) {
     PASS();
 }
 
+/* CRLF line endings: the separator line itself is "---\r\n", not "---\n".
+ * Before the fix, is_sep only matched p[3] == '\n' or '\0', so a CRLF
+ * separator was invisible -- both documents got fed to cbm_yaml_parse
+ * (single-document only) as one blob, and the second document's data was
+ * silently dropped. Assert BOTH documents' contributions land: the first
+ * doc's Resource/DEPENDS_ON edge AND the second doc's API/DECLARES_PROVIDES
+ * edge, so a regression to LF-only detection fails this test. */
+TEST(catalog_multi_document_split_crlf) {
+    const char *yaml = "kind: Component\r\n"
+                       "spec:\r\n"
+                       "  type: service\r\n"
+                       "  dependsOn:\r\n"
+                       "    - resource:registry-sqs/crlf-queue\r\n"
+                       "---\r\n"
+                       "kind: Component\r\n"
+                       "spec:\r\n"
+                       "  type: service\r\n"
+                       "  providesApis:\r\n"
+                       "    - api:registry-events/crlf-check\r\n";
+    catalog_fixture_t fx;
+    ASSERT(catalog_fixture_begin(&fx, yaml));
+
+    ASSERT_EQ(0, cbm_pass_catalog_run_path(fx.project, fx.catalog_path));
+    /* first doc's edge */
+    ASSERT_EQ(1, catalog_count_nodes(&fx, "Resource", "__resource__sqs/crlf-queue"));
+    ASSERT_EQ(1, catalog_count_edges(&fx, "DEPENDS_ON"));
+    /* second doc's edge -- dropped entirely if the CRLF separator isn't
+     * recognized and both docs get concatenated into one parse. */
+    ASSERT_EQ(1, catalog_count_nodes(&fx, "API", "__api__event/crlf-check"));
+    ASSERT_EQ(1, catalog_count_edges(&fx, "DECLARES_PROVIDES"));
+
+    catalog_fixture_end(&fx);
+    PASS();
+}
+
+/* A "--- # comment" separator (valid YAML: a document-start marker may carry
+ * trailing whitespace/a comment on the same line) must also split the
+ * documents, not be swallowed into the preceding document's body. */
+TEST(catalog_multi_document_split_separator_with_comment) {
+    const char *yaml = "kind: Component\n"
+                       "spec:\n"
+                       "  type: service\n"
+                       "  dependsOn:\n"
+                       "    - resource:registry-sqs/comment-queue\n"
+                       "--- # next component\n"
+                       "kind: Component\n"
+                       "spec:\n"
+                       "  type: service\n"
+                       "  providesApis:\n"
+                       "    - api:registry-events/comment-check\n";
+    catalog_fixture_t fx;
+    ASSERT(catalog_fixture_begin(&fx, yaml));
+
+    ASSERT_EQ(0, cbm_pass_catalog_run_path(fx.project, fx.catalog_path));
+    ASSERT_EQ(1, catalog_count_nodes(&fx, "Resource", "__resource__sqs/comment-queue"));
+    ASSERT_EQ(1, catalog_count_edges(&fx, "DEPENDS_ON"));
+    ASSERT_EQ(1, catalog_count_nodes(&fx, "API", "__api__event/comment-check"));
+    ASSERT_EQ(1, catalog_count_edges(&fx, "DECLARES_PROVIDES"));
+
+    catalog_fixture_end(&fx);
+    PASS();
+}
+
 /* Edge case: a trailing "---" with no following document, and no trailing
  * newline on the final content line. */
 TEST(catalog_multi_document_trailing_separator_no_final_newline) {
@@ -246,17 +309,17 @@ TEST(catalog_missing_file_is_noop) {
     PASS();
 }
 
-/* ── Re-index regression: catalog data must survive the real pipeline's
- * staging DB -> atomic rename ────────────────────────────────────────────
+/* ── Re-index regression: catalog nodes/edges must survive two full-rebuild
+ * pipeline runs (the staging DB -> atomic rename swap) ─────────────────────
  *
- * Before this fix, cbm_pass_catalog wrote CatalogComponent/Resource/API
- * nodes and DEPENDS_ON/DECLARES_* edges straight to the store at the final
- * published DB path (cbm_store_upsert_node/cbm_store_insert_edge), unlike
- * sibling predump passes (route-match et al.) which emit into ctx->gbuf --
- * the in-memory graph buffer the pipeline dumps to a STAGING db and then
- * atomic-renames over the final db. A full re-index rebuilds the DB from
- * gbuf into that staging file and swaps it in, silently discarding any
- * direct-to-store writes the catalog pass made on the previous run.
+ * predump_catalog emits through ctx->gbuf -- the SAME in-memory graph buffer
+ * sibling predump passes (route-match et al.) write to -- which the pipeline
+ * dumps to a STAGING db and then atomic-renames over the final db. This test
+ * guards that path: if a regression made the catalog pass write straight to
+ * the store instead (cbm_store_upsert_node/cbm_store_insert_edge, bypassing
+ * gbuf), its nodes/edges would be silently discarded when the second run's
+ * staging DB replaces the final DB, since they'd never have been folded into
+ * gbuf for the rebuild to pick up.
  *
  * This reproduces the exact full-reindex mechanism used by
  * pipeline_adr_survives_full_reindex in tests/test_pipeline.c: run the real
@@ -264,11 +327,28 @@ TEST(catalog_missing_file_is_noop) {
  * run_predump_passes exactly as production indexing does, then add enough
  * files to exceed the incremental threshold so the second run rebuilds the
  * DB via the staging path, and assert the catalog nodes/edges are still
- * present afterward. */
+ * present afterward.
+ *
+ * Hermeticity: cbm_pipeline_new is given an explicit db_path below, so
+ * resolve_db_path() never consults CBM_CACHE_DIR/$HOME on its own -- but the
+ * regression this test guards against (a catalog pass that reverts to
+ * cbm_pass_catalog_run_path's cbm_store_open(project) resolution instead of
+ * ctx->gbuf) WOULD consult it, falling back to $HOME/.cache when unset. Pin
+ * CBM_CACHE_DIR at a throwaway temp dir for the duration of the test so that
+ * regression, if reintroduced, cannot write into the developer's real home
+ * cache. */
 TEST(catalog_survives_full_reindex) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_catalog_reindex_XXXXXX");
     ASSERT(cbm_mkdtemp(tmp));
+
+    char cache_dir[256];
+    snprintf(cache_dir, sizeof(cache_dir), "/tmp/cbm_catalog_reindex_cache_XXXXXX");
+    ASSERT(cbm_mkdtemp(cache_dir));
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    ASSERT(!saved_cache || saved_cache_copy);
+    ASSERT_EQ(0, cbm_setenv("CBM_CACHE_DIR", cache_dir, 1));
 
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/test.db", tmp);
@@ -347,6 +427,14 @@ TEST(catalog_survives_full_reindex) {
 
     cbm_store_close(s2);
     th_rmtree(tmp);
+
+    if (saved_cache_copy) {
+        (void)cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+        free(saved_cache_copy);
+    } else {
+        (void)cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    th_rmtree(cache_dir);
     PASS();
 }
 
@@ -355,6 +443,8 @@ void suite_catalog(void) {
     RUN_TEST(catalog_emits_declared_edges);
     RUN_TEST(catalog_consumes_apis_edge);
     RUN_TEST(catalog_multi_document_split);
+    RUN_TEST(catalog_multi_document_split_crlf);
+    RUN_TEST(catalog_multi_document_split_separator_with_comment);
     RUN_TEST(catalog_multi_document_trailing_separator_no_final_newline);
     RUN_TEST(catalog_component_ref_skipped);
     RUN_TEST(catalog_missing_file_is_noop);

@@ -80,16 +80,31 @@ static int64_t store_emit_insert_edge(void *sink_, int64_t source_id, int64_t ta
     return cbm_store_insert_edge(sink->store, &e);
 }
 
-/* Split a multi-document YAML buffer on lines equal to "---"; call fn per
- * doc. `buf` is mutated in place (temporary NUL splices, restored before
- * returning) so callers must own a writable copy. Stops early and returns
- * fn's result the first time fn returns non-zero. */
+/* True if `p` begins a YAML document-start marker line: exactly three
+ * dashes followed by end-of-line (\n or \0), a lone \r (CRLF line ending),
+ * or whitespace/'#' introducing trailing content (e.g. "--- # comment").
+ * Deliberately excludes four-or-more dashes ("----") and "---foo", since
+ * p[3] isn't in the accepted set for either. */
+static int is_doc_separator(const char *p) {
+    if (strncmp(p, "---", 3) != 0) {
+        return 0;
+    }
+    char c = p[3];
+    return c == '\n' || c == '\0' || c == '\r' || c == ' ' || c == '\t' || c == '#';
+}
+
+/* Split a multi-document YAML buffer on lines starting with "---" (see
+ * is_doc_separator for the exact grammar accepted, including CRLF line
+ * endings and trailing comments); call fn per doc. `buf` is mutated in
+ * place (temporary NUL splices, restored before returning) so callers must
+ * own a writable copy. Stops early and returns fn's result the first time
+ * fn returns non-zero. */
 static int for_each_document(char *buf, int (*fn)(const char *doc, void *ctx), void *ctx) {
     char *start = buf, *p = buf;
     int rc = 0;
     for (;;) {
         char *nl = strchr(p, '\n');
-        int is_sep = (!strncmp(p, "---", 3) && (p[3] == '\n' || p[3] == '\0'));
+        int is_sep = is_doc_separator(p);
         if (is_sep || !nl) {
             char *end = is_sep ? p : (nl ? nl + 1 : p + strlen(p));
             char saved = *end;
