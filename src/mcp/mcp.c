@@ -347,8 +347,9 @@ typedef struct {
 static const tool_def_t TOOLS[] = {
     {"index_repository", "Index repository",
      "Index a repository into the knowledge graph. "
-     "Special mode 'cross-repo-intelligence': skip extraction, only match Routes/Channels "
-     "across projects to create CROSS_HTTP_CALLS/CROSS_ASYNC_CALLS/CROSS_CHANNEL edges. "
+     "Special mode 'cross-repo-intelligence': skip extraction, only match Routes/Channels/"
+     "Resources across projects to create CROSS_HTTP_CALLS/CROSS_ASYNC_CALLS/CROSS_CHANNEL/"
+     "CROSS_DATASTORE edges. "
      "Requires target_projects param. Ensure target projects have fresh indexes first. "
      "COVERAGE: the response reports files that were NOT fully indexed — 'skipped' (not "
      "indexed at all: oversized/read/parse failures) and 'parse_partial' (indexed, but "
@@ -4667,7 +4668,8 @@ static void append_cross_repo_summary(yyjson_mut_doc *doc, yyjson_mut_val *root,
     yyjson_mut_val *cr = yyjson_mut_obj(doc);
     static const char *cross_types[] = {"CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS",
                                         "CROSS_CHANNEL",       "CROSS_GRPC_CALLS",
-                                        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS"};
+                                        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",
+                                        "CROSS_DATASTORE"};
     for (int t = 0; t < (int)(sizeof(cross_types) / sizeof(cross_types[0])); t++) {
         for (int i = 0; i < schema->edge_type_count; i++) {
             if (strcmp(schema->edge_types[i].type, cross_types[t]) == 0) {
@@ -5130,7 +5132,8 @@ static char *handle_get_architecture(cbm_mcp_server_t *srv, const char *args) {
         {
             static const char *const cross_types[] = {"CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS",
                                                       "CROSS_CHANNEL",       "CROSS_GRPC_CALLS",
-                                                      "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS"};
+                                                      "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",
+                                                      "CROSS_DATASTORE"};
             int cross_total = 0;
             for (int t = 0; t < (int)(sizeof(cross_types) / sizeof(cross_types[0])); t++) {
                 for (int i = 0; i < schema.edge_type_count; i++) {

@@ -3026,6 +3026,70 @@ TEST(tool_get_architecture_emits_populated_sections) {
     PASS();
 }
 
+/* Task 4 (catalog ingestion plan): append_cross_repo_summary's cross_types
+ * table must include CROSS_DATASTORE so catalog-sourced resource-join edges
+ * (Task 3) show up in the cross_repo_links summary alongside the other
+ * CROSS_* types. RED on unfixed code: cross_repo_links carries no
+ * "CROSS_DATASTORE" key even though the edge exists in the store. */
+TEST(tool_get_architecture_reports_cross_datastore_summary) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(st);
+
+    const char *proj = "cross-datastore-test";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/cross-datastore-test");
+
+    cbm_node_t caller = {0};
+    caller.project = proj;
+    caller.label = "Function";
+    caller.name = "write_order";
+    caller.qualified_name = "cross-datastore-test.svc.write_order";
+    caller.file_path = "svc.go";
+    caller.start_line = 1;
+    caller.end_line = 2;
+    int64_t caller_id = cbm_store_upsert_node(st, &caller);
+    ASSERT_GT(caller_id, 0);
+
+    cbm_node_t resource = {0};
+    resource.project = proj;
+    resource.label = "Resource";
+    resource.name = "orders-table";
+    resource.qualified_name = "__resource__orders-table";
+    resource.file_path = "catalog.yaml";
+    resource.start_line = 1;
+    resource.end_line = 1;
+    int64_t resource_id = cbm_store_upsert_node(st, &resource);
+    ASSERT_GT(resource_id, 0);
+
+    cbm_edge_t datastore_edge = {0};
+    datastore_edge.project = proj;
+    datastore_edge.source_id = caller_id;
+    datastore_edge.target_id = resource_id;
+    datastore_edge.type = "CROSS_DATASTORE";
+    datastore_edge.properties_json = "{\"source\":\"catalog\"}";
+    ASSERT_GT(cbm_store_insert_edge(st, &datastore_edge), 0);
+
+    char *resp = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"tools/call\","
+             "\"params\":{\"name\":\"get_architecture\","
+             "\"arguments\":{\"project\":\"cross-datastore-test\",\"aspects\":[\"all\"],"
+             "\"format\":\"json\"}}}");
+    ASSERT_NOT_NULL(resp);
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+
+    ASSERT_NOT_NULL(strstr(inner, "\"CROSS_DATASTORE\":1"));
+    ASSERT_NOT_NULL(strstr(inner, "cross_repo_links"));
+
+    free(inner);
+    free(resp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* Distills PR #560 (overview subset): "overview" must expand to a compact
  * subset — every aspect EXCEPT file_tree. Before the fix, "overview" was not
  * registered in either aspect gate (want_aspect in store.c, aspect_wanted in
@@ -9395,6 +9459,7 @@ SUITE(mcp) {
     RUN_TEST(tool_delete_project_not_found);
     RUN_TEST(tool_get_architecture_empty);
     RUN_TEST(tool_get_architecture_emits_populated_sections);
+    RUN_TEST(tool_get_architecture_reports_cross_datastore_summary);
     RUN_TEST(tool_get_architecture_overview_compact_subset_pr560);
     RUN_TEST(tool_get_architecture_rejects_unknown_aspect_pr560);
     RUN_TEST(tool_get_architecture_accepts_project_name_alias_issue640);
