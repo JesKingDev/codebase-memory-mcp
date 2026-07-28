@@ -17,6 +17,8 @@ typedef struct {
     int grpc_edges;    /* CROSS_GRPC_CALLS edges created */
     int graphql_edges; /* CROSS_GRAPHQL_CALLS edges created */
     int trpc_edges;    /* CROSS_TRPC_CALLS edges created */
+    int declared_api_edges;      /* CROSS_ASYNC_CALLS from catalog provides/consumes */
+    int declared_resource_edges; /* CROSS_CHANNEL + CROSS_DATASTORE from catalog dependsOn */
     int projects_scanned;
     double elapsed_ms;
     bool failed;          /* source/target validation, open, or allocation failed */

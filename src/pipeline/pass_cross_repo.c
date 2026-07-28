@@ -201,14 +201,27 @@ static void build_cross_props(char *buf, size_t bufsz, const char *target_projec
     snprintf(buf + n, bufsz - (size_t)n, "}");
 }
 
+/* Build CROSS_ASYNC_CALLS/CROSS_CHANNEL/CROSS_DATASTORE properties for an
+ * edge produced by joining catalog-declared APIs/Resources (as opposed to
+ * code-discovered routes/channels) — carries "source":"catalog" so callers
+ * can distinguish declared links from ones found in application code. */
+static void build_catalog_cross_props(char *buf, size_t bufsz, const char *target_project,
+                                      const char *target_component, const char *canonical_ref) {
+    snprintf(buf, bufsz,
+            "{\"target_project\":\"%s\",\"target_component\":\"%s\","
+            "\"canonical_ref\":\"%s\",\"source\":\"catalog\"}",
+            target_project ? target_project : "", target_component ? target_component : "",
+            canonical_ref ? canonical_ref : "");
+}
+
 /* Delete all CROSS_* edges for a project from a store. Cancellation is checked
  * before every destructive statement so a pre-cancelled request never erases
  * the previous generation. */
 static cr_run_status_t delete_cross_edges(cbm_store_t *store, const char *project,
                                           cr_run_context_t *ctx) {
     static const char *const edge_types[] = {
-        "CROSS_HTTP_CALLS", "CROSS_ASYNC_CALLS",   "CROSS_CHANNEL",
-        "CROSS_GRPC_CALLS", "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",
+        "CROSS_HTTP_CALLS", "CROSS_ASYNC_CALLS",   "CROSS_CHANNEL",   "CROSS_GRPC_CALLS",
+        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS", "CROSS_DATASTORE",
     };
     struct sqlite3 *db = cbm_store_get_db(store);
     if (!db) {
@@ -904,6 +917,228 @@ static cr_match_result_t match_channels(cbm_store_t *src_store, const char *src_
     return cr_match_finish(ctx, count, failed);
 }
 
+/* ── Phase E: Catalog-declared cross-repo matching ──────────────────
+ * predump_catalog (pass_catalog.c) ingests catalog-info.yaml declared
+ * dependencies into API/Resource/CatalogComponent nodes per project,
+ * canonicalizing names (cbm_resource_canon_name) so the same messaging
+ * topic or datastore is addressed identically regardless of which repo's
+ * YAML spelled it. These two matchers join that canonical qualified_name
+ * across projects to link a provider's declaration to a consumer's. */
+
+enum {
+    CR_DATASTORE_PREFIX_COUNT = 4,
+};
+
+/* True when a "__resource__<canon>" qualified_name's canonical prefix names
+ * a datastore transport (registry-pg/mssql/redis4/es5) rather than a
+ * messaging one (sns/sqs/event/rabbitmq). */
+static bool cr_is_datastore_resource(const char *resource_qn) {
+    static const char *const datastore_prefixes[CR_DATASTORE_PREFIX_COUNT] = {
+        "registry-pg/",
+        "registry-mssql/",
+        "registry-redis4/",
+        "registry-es5/",
+    };
+    static const char *const resource_prefix = "__resource__";
+    size_t resource_prefix_len = strlen(resource_prefix);
+    if (strncmp(resource_qn, resource_prefix, resource_prefix_len) != 0) {
+        return false;
+    }
+    const char *canon = resource_qn + resource_prefix_len;
+    for (int i = 0; i < CR_DATASTORE_PREFIX_COUNT; i++) {
+        size_t len = strlen(datastore_prefixes[i]);
+        if (strncmp(canon, datastore_prefixes[i], len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Look up a single same-qualified_name node in tgt_store carrying an inbound
+ * edge of `consume_edge_type`, mirroring try_match_channel_listener's
+ * store-join shape but keyed on qualified_name instead of node name. On a
+ * hit, writes a bidirectional CROSS_* edge of `cross_edge_type` — forward
+ * from the src component to the local ref node, reverse from the tgt
+ * component to the tgt ref node — both stamped "source":"catalog". */
+static int try_match_declared_ref(cbm_store_t *src_store, const char *src_project,
+                                  cbm_store_t *tgt_store, const char *tgt_project,
+                                  const char *label, const char *consume_edge_type,
+                                  const char *cross_edge_type, const char *ref_qn,
+                                  int64_t src_comp_id, int64_t src_ref_id,
+                                  cr_run_context_t *ctx) {
+    if (cr_cancel_requested(ctx)) {
+        return CBM_STORE_NOT_FOUND;
+    }
+    struct sqlite3 *tgt_db = cbm_store_get_db(tgt_store);
+    if (!tgt_db) {
+        return CBM_STORE_ERR;
+    }
+    sqlite3_stmt *tq = NULL;
+    char sql[CBM_SZ_256];
+    snprintf(sql, sizeof(sql),
+            "SELECT n.id, e.source_id FROM nodes n "
+            "JOIN edges e ON e.target_id = n.id AND e.type = '%s' "
+            "WHERE n.project = ?1 AND n.qualified_name = ?2 AND n.label = '%s' LIMIT 1",
+            consume_edge_type, label);
+    if (sqlite3_prepare_v2(tgt_db, sql, CBM_NOT_FOUND, &tq, NULL) != SQLITE_OK) {
+        return CBM_STORE_ERR;
+    }
+    if (sqlite3_bind_text(tq, SKIP_ONE, tgt_project, CBM_NOT_FOUND, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_text(tq, PAIR_LEN, ref_qn, CBM_NOT_FOUND, SQLITE_STATIC) != SQLITE_OK) {
+        sqlite3_finalize(tq);
+        return CBM_STORE_ERR;
+    }
+
+    int64_t tgt_ref_id = 0;
+    int64_t tgt_comp_id = 0;
+    int step_rc = sqlite3_step(tq);
+    if (step_rc == SQLITE_ROW) {
+        tgt_ref_id = sqlite3_column_int64(tq, 0);
+        tgt_comp_id = sqlite3_column_int64(tq, SKIP_ONE);
+    }
+    int finalize_rc = sqlite3_finalize(tq);
+    if ((step_rc != SQLITE_ROW && step_rc != SQLITE_DONE) || finalize_rc != SQLITE_OK) {
+        return CBM_STORE_ERR;
+    }
+    if (step_rc == SQLITE_DONE) {
+        return 0;
+    }
+
+    char src_comp_name[CBM_SZ_256] = {0};
+    char src_comp_file[CBM_SZ_512] = {0};
+    if (!lookup_node_info(cbm_store_get_db(src_store), src_comp_id, src_comp_name,
+                          sizeof(src_comp_name), src_comp_file, sizeof(src_comp_file))) {
+        return CBM_STORE_ERR;
+    }
+    char tgt_comp_name[CBM_SZ_256] = {0};
+    char tgt_comp_file[CBM_SZ_512] = {0};
+    if (!lookup_node_info(tgt_db, tgt_comp_id, tgt_comp_name, sizeof(tgt_comp_name),
+                          tgt_comp_file, sizeof(tgt_comp_file))) {
+        return CBM_STORE_ERR;
+    }
+
+    /* Forward edge: local component → local ref node */
+    char fwd[CR_PROPS_BUF];
+    build_catalog_cross_props(fwd, sizeof(fwd), tgt_project, tgt_comp_name, ref_qn);
+    if (!insert_cross_edge(src_store, src_project, src_comp_id, src_ref_id, cross_edge_type, fwd,
+                           ctx)) {
+        return cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR;
+    }
+    if (cr_cancel_requested(ctx)) {
+        return CBM_STORE_NOT_FOUND;
+    }
+
+    /* Reverse edge: target component → target ref node */
+    char rev[CR_PROPS_BUF];
+    build_catalog_cross_props(rev, sizeof(rev), src_project, src_comp_name, ref_qn);
+    return insert_cross_edge(tgt_store, tgt_project, tgt_comp_id, tgt_ref_id, cross_edge_type, rev,
+                             ctx)
+               ? 1
+               : (cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR);
+}
+
+/* Shared scan: for each `label` node in src with an inbound edge of
+ * `provide_edge_type`, try to join it against a same-qualified_name node in
+ * tgt carrying an inbound edge of `consume_edge_type`. `cross_edge_type` is
+ * either fixed (API join → always CROSS_ASYNC_CALLS) or derived per-row via
+ * `edge_type_for_qn` (Resource join → CROSS_CHANNEL/CROSS_DATASTORE); pass
+ * NULL for the latter to use `cross_edge_type` unconditionally. */
+static cr_match_result_t match_declared_refs(cbm_store_t *src_store, const char *src_project,
+                                             cbm_store_t *tgt_store, const char *tgt_project,
+                                             const char *label, const char *provide_edge_type,
+                                             const char *consume_edge_type,
+                                             const char *cross_edge_type,
+                                             const char *(*edge_type_for_qn)(const char *),
+                                             cr_run_context_t *ctx) {
+    struct sqlite3 *src_db = cbm_store_get_db(src_store);
+    if (!src_db) {
+        return cr_match_finish(ctx, 0, true);
+    }
+
+    sqlite3_stmt *s = NULL;
+    char sql[CBM_SZ_256];
+    snprintf(sql, sizeof(sql),
+            "SELECT DISTINCT n.id, n.qualified_name, e.source_id FROM nodes n "
+            "JOIN edges e ON e.target_id = n.id AND e.type = '%s' "
+            "WHERE n.project = ?1 AND n.label = '%s' ORDER BY n.id, e.source_id",
+            provide_edge_type, label);
+    if (sqlite3_prepare_v2(src_db, sql, CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+        return cr_match_finish(ctx, 0, true);
+    }
+    if (sqlite3_bind_text(s, SKIP_ONE, src_project, CBM_NOT_FOUND, SQLITE_STATIC) != SQLITE_OK) {
+        sqlite3_finalize(s);
+        return cr_match_finish(ctx, 0, true);
+    }
+
+    int count = 0;
+    int scanned = 0;
+    int step_rc = SQLITE_DONE;
+    bool failed = false;
+    while (scanned < CR_MAX_EDGES && !cr_cancel_requested(ctx) &&
+          (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+        scanned++;
+        const char *ref_qn = (const char *)sqlite3_column_text(s, SKIP_ONE);
+        if (!ref_qn) {
+            continue;
+        }
+        int64_t ref_id = sqlite3_column_int64(s, 0);
+        int64_t comp_id = sqlite3_column_int64(s, PAIR_LEN);
+
+        char *ref_qn_copy = cbm_strdup(ref_qn);
+        if (!ref_qn_copy) {
+            failed = true;
+            break;
+        }
+        const char *edge_type = edge_type_for_qn ? edge_type_for_qn(ref_qn_copy) : cross_edge_type;
+
+        int matched = try_match_declared_ref(src_store, src_project, tgt_store, tgt_project, label,
+                                             consume_edge_type, edge_type, ref_qn_copy, comp_id,
+                                             ref_id, ctx);
+        free(ref_qn_copy);
+        if (matched == CBM_STORE_ERR) {
+            failed = true;
+            break;
+        }
+        if (matched == CBM_STORE_NOT_FOUND && cr_cancel_requested(ctx)) {
+            break;
+        }
+        if (matched > 0) {
+            count++;
+        }
+    }
+    if (!failed && !cr_cancel_requested(ctx) && scanned < CR_MAX_EDGES && step_rc != SQLITE_DONE) {
+        failed = true;
+    }
+    if (sqlite3_finalize(s) != SQLITE_OK) {
+        failed = true;
+    }
+    return cr_match_finish(ctx, count, failed);
+}
+
+static const char *cr_resource_cross_edge_type(const char *resource_qn) {
+    return cr_is_datastore_resource(resource_qn) ? "CROSS_DATASTORE" : "CROSS_CHANNEL";
+}
+
+/* API nodes declared provided (source) joined against API nodes declared
+ * consumed (target) by the same canonical qualified_name. */
+static cr_match_result_t match_declared_apis(cbm_store_t *src_store, const char *src_project,
+                                             cbm_store_t *tgt_store, const char *tgt_project,
+                                             cr_run_context_t *ctx) {
+    return match_declared_refs(src_store, src_project, tgt_store, tgt_project, "API",
+                               "DECLARES_PROVIDES", "DECLARES_CONSUMES", "CROSS_ASYNC_CALLS", NULL,
+                               ctx);
+}
+
+/* Resource nodes DEPENDS_ON in both projects, joined by canonical
+ * qualified_name; edge type depends on whether the canonical prefix names a
+ * datastore or messaging transport. */
+static cr_match_result_t match_declared_resources(cbm_store_t *src_store, const char *src_project,
+                                                  cbm_store_t *tgt_store, const char *tgt_project,
+                                                  cr_run_context_t *ctx) {
+    return match_declared_refs(src_store, src_project, tgt_store, tgt_project, "Resource",
+                               "DEPENDS_ON", "DEPENDS_ON", NULL, cr_resource_cross_edge_type, ctx);
+}
+
 /* ── Phase D: Generic route-type matcher (gRPC, GraphQL, tRPC) ──── */
 
 /* Look up a node's qualified_name by id. Returns true if found and reports SQL
@@ -1298,6 +1533,37 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
                 &result.channel_edges, match_channels(src_store, project, tgt_store, tgt, &run));
         }
         if (match_status == CR_RUN_OK) {
+            match_status = add_match_count(
+                &result.declared_api_edges,
+                match_declared_apis(src_store, project, tgt_store, tgt, &run));
+        }
+        /* Reverse direction: cross-repo matching is invoked from a single
+         * source project against its targets (often "*"), so when THIS
+         * project is the consumer rather than the provider, the forward
+         * pass above (which looks for src's DECLARES_PROVIDES) finds
+         * nothing — the provider's DECLARES_PROVIDES lives in tgt. Mirrors
+         * match_http_routes's forward+reverse pair above; the store's
+         * (source, target, type) upsert keeps re-recorded rows unique. */
+        if (match_status == CR_RUN_OK) {
+            match_status = add_match_count(
+                &result.declared_api_edges,
+                match_declared_apis(tgt_store, tgt, src_store, project, &run));
+        }
+        /* No reverse-direction second call here, unlike match_declared_apis
+         * above: DEPENDS_ON is symmetric (both projects independently
+         * depend on the shared resource — there is no provider/consumer
+         * split the way DECLARES_PROVIDES/DECLARES_CONSUMES has), so the
+         * forward call alone already finds a src<->tgt pairing regardless
+         * of which project the pass happens to be sourced from. Adding a
+         * reverse call here double-counts the same pairing (confirmed by a
+         * failing test: declared_resource_edges came back 2 for one shared
+         * dependency) without discovering anything new. */
+        if (match_status == CR_RUN_OK) {
+            match_status = add_match_count(
+                &result.declared_resource_edges,
+                match_declared_resources(src_store, project, tgt_store, tgt, &run));
+        }
+        if (match_status == CR_RUN_OK) {
             match_status =
                 add_match_count(&result.grpc_edges,
                                 match_typed_routes(src_store, project, tgt_store, tgt, "GRPC_CALLS",
@@ -1343,7 +1609,8 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
                      result.partial_results ? "true" : "false");
     } else {
         int total = result.http_edges + result.async_edges + result.channel_edges +
-                    result.grpc_edges + result.graphql_edges + result.trpc_edges;
+                    result.grpc_edges + result.graphql_edges + result.trpc_edges +
+                    result.declared_api_edges + result.declared_resource_edges;
         cbm_log_info("cross_repo.done", "project", project, "total", cr_itoa(total));
     }
 
