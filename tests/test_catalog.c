@@ -297,6 +297,50 @@ TEST(catalog_component_ref_skipped) {
     PASS();
 }
 
+/* A pathologically long ref (namespace + name crafted so the canonicalized
+ * form still fits its own bound, but the verbatim ref plus canon together
+ * overflow the edge's 512-byte properties_json buffer) must be skipped, not
+ * truncated-and-persisted. `ns` uses the "sns-<anything>" account-scoped
+ * pattern (maps to a fixed 3-char "sns" transport regardless of length) so
+ * it can be the full 63 chars the local ns buffer allows while barely
+ * touching the canon budget; `name` is a 123-char core plus enough trailing
+ * dashes to hit the 255-char cap that cbm_resource_canon_name allows before
+ * its own truncation guard fires — the dashes collapse and get trimmed away
+ * entirely, so they inflate the verbatim ref without inflating canon. This
+ * is not a realistic Backstage ref; it exists solely to prove the
+ * properties_json snprintf-truncation guard skips the edge instead of
+ * writing malformed JSON. */
+TEST(catalog_overlong_ref_skips_truncated_props) {
+    char ns[64];
+    memset(ns, 'x', sizeof(ns) - 1);
+    ns[sizeof(ns) - 1] = '\0';
+    memcpy(ns, "sns-", 4); /* keep the "sns-" prefix that maps to a fixed-length transport */
+
+    char name[256];
+    memset(name, 'y', 123);
+    memset(name + 123, '-', 255 - 123);
+    name[255] = '\0';
+
+    char yaml[700];
+    snprintf(yaml, sizeof(yaml),
+             "kind: Component\n"
+             "spec:\n"
+             "  type: service\n"
+             "  dependsOn:\n"
+             "    - resource:%s/%s\n",
+             ns, name);
+
+    catalog_fixture_t fx;
+    ASSERT(catalog_fixture_begin(&fx, yaml));
+
+    ASSERT_EQ(0, cbm_pass_catalog_run_path(fx.project, fx.catalog_path));
+    /* The edge must be skipped outright rather than carry truncated JSON. */
+    ASSERT_EQ(0, catalog_count_edges(&fx, "DEPENDS_ON"));
+
+    catalog_fixture_end(&fx);
+    PASS();
+}
+
 /* Absent catalog-info.yaml: no-op, not an error. */
 TEST(catalog_missing_file_is_noop) {
     catalog_fixture_t fx;
@@ -447,6 +491,7 @@ void suite_catalog(void) {
     RUN_TEST(catalog_multi_document_split_separator_with_comment);
     RUN_TEST(catalog_multi_document_trailing_separator_no_final_newline);
     RUN_TEST(catalog_component_ref_skipped);
+    RUN_TEST(catalog_overlong_ref_skips_truncated_props);
     RUN_TEST(catalog_missing_file_is_noop);
     RUN_TEST(catalog_survives_full_reindex);
 }

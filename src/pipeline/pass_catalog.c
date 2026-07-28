@@ -165,7 +165,10 @@ static int emit_declared(const catalog_emitter_t *em, int64_t comp_id, const cha
     bool is_api = !strncmp(ref, "api:", 4);
     const char *label = is_api ? "API" : "Resource";
     char qn[160];
-    snprintf(qn, sizeof(qn), "__%s__%s", is_api ? "api" : "resource", canon);
+    int qn_wrote = snprintf(qn, sizeof(qn), "__%s__%s", is_api ? "api" : "resource", canon);
+    if (qn_wrote < 0 || (size_t)qn_wrote >= sizeof(qn)) {
+        return 0; /* qualified_name would be truncated: skip rather than mint a mangled node */
+    }
 
     int64_t ref_id = upsert_ref_node(em, label, qn, canon);
     if (ref_id <= 0) {
@@ -173,9 +176,12 @@ static int emit_declared(const catalog_emitter_t *em, int64_t comp_id, const cha
     }
 
     char props[512];
-    snprintf(props, sizeof(props),
-             "{\"source\":\"catalog\",\"declared_ref\":\"%s\",\"canonical_ref\":\"%s\"}", ref,
-             canon);
+    int props_wrote = snprintf(
+        props, sizeof(props),
+        "{\"source\":\"catalog\",\"declared_ref\":\"%s\",\"canonical_ref\":\"%s\"}", ref, canon);
+    if (props_wrote < 0 || (size_t)props_wrote >= sizeof(props)) {
+        return 0; /* properties_json would be truncated: skip the edge rather than persist malformed JSON */
+    }
     return em->insert_edge(em->sink, comp_id, ref_id, edge_type, props) > 0 ? 0 : -1;
 }
 
@@ -230,7 +236,11 @@ static int handle_document(const char *doc, void *vctx) {
      * (both cbm_pass_catalog's ctx->project_name and the test seam's
      * `project` argument), so it is a correct, deterministic stand-in. */
     char comp_qn[300];
-    snprintf(comp_qn, sizeof(comp_qn), "__component__%s", dc->project);
+    int comp_qn_wrote = snprintf(comp_qn, sizeof(comp_qn), "__component__%s", dc->project);
+    if (comp_qn_wrote < 0 || (size_t)comp_qn_wrote >= sizeof(comp_qn)) {
+        cbm_yaml_free(root);
+        return -1; /* qualified_name would be truncated: skip the whole document rather than mint a mangled component node */
+    }
     int64_t comp_id = dc->em->upsert_node(dc->em->sink, "CatalogComponent", dc->project, comp_qn,
                                          "{\"source\":\"catalog\"}");
     if (comp_id <= 0) {

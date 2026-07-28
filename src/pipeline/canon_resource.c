@@ -37,10 +37,17 @@ bool cbm_resource_canon_name(const char *ns, const char *name, char *out, size_t
         return false;
     }
 
-    /* Lowercase into a working buffer. */
+    /* Lowercase into a working buffer. Over-long input must fail loudly
+     * rather than silently truncate: this function is a parity twin of the
+     * Python `derive_canon`, which has no such cap, so a truncated-but-true
+     * result here could wrongly collapse two distinct long names to the
+     * same canon. */
     char n[256];
     size_t j = 0;
-    for (size_t i = 0; name[i] && j + 1 < sizeof(n); i++) {
+    for (size_t i = 0; name[i]; i++) {
+        if (j + 1 >= sizeof(n)) {
+            return false; /* name does not fit the working buffer */
+        }
         n[j++] = (char)tolower((unsigned char)name[i]);
     }
     n[j] = '\0';

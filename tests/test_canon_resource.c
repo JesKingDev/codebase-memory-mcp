@@ -103,6 +103,20 @@ TEST(canon_resource_truncation) {
     PASS();
 }
 
+/* Over-long `name` (>256 chars) must not silently truncate-and-succeed: the
+ * Python `derive_canon` parity twin has no such cap, so a truncated-but-true
+ * result here could wrongly collapse two distinct over-long names to the
+ * same canon. This guards the loud-failure fix, not a real Backstage input --
+ * real resource names are far shorter. */
+TEST(canon_resource_overlong_name_fails_loudly) {
+    char longname[300];
+    memset(longname, 'a', sizeof(longname) - 1);
+    longname[sizeof(longname) - 1] = '\0';
+    char buf[512];
+    ASSERT_FALSE(cbm_resource_canon_name("registry-sns", longname, buf, sizeof(buf)));
+    PASS();
+}
+
 void suite_canon_resource(void);
 void suite_canon_resource(void) {
     RUN_TEST(canon_resource_sns_basic);
@@ -114,4 +128,5 @@ void suite_canon_resource(void) {
     RUN_TEST(canon_resource_rabbitmq_dotted_to_dashed);
     RUN_TEST(canon_resource_null_safety);
     RUN_TEST(canon_resource_truncation);
+    RUN_TEST(canon_resource_overlong_name_fails_loudly);
 }
