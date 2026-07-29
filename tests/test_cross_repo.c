@@ -179,6 +179,131 @@ static int cross_repo_count_edges(const cross_repo_fixture_t *fixture, const cha
     return count;
 }
 
+/* True if any edge of `edge_type` in `project` has a properties_json
+ * containing `needle` (used to assert "source":"catalog" stamping). */
+static bool cross_repo_edge_props_contain(const cross_repo_fixture_t *fixture, const char *project,
+                                          const char *edge_type, const char *needle) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return false;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    if (!store) {
+        return false;
+    }
+    struct sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *st = NULL;
+    bool found = false;
+    if (db &&
+        sqlite3_prepare_v2(db, "SELECT properties FROM edges WHERE project = ?1 AND type = ?2",
+                           CBM_NOT_FOUND, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC);
+        sqlite3_bind_text(st, PAIR_LEN, edge_type, CBM_NOT_FOUND, SQLITE_STATIC);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *props = (const char *)sqlite3_column_text(st, 0);
+            if (props && strstr(props, needle)) {
+                found = true;
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(st);
+    cbm_store_close(store);
+    return found;
+}
+
+/* Seed a CatalogComponent + API node in `project` with a DECLARES_PROVIDES
+ * (or DECLARES_CONSUMES, when `provides` is false) edge from the component
+ * to the API node. `api_qn` is the bare canonical name (no "__api__" prefix
+ * — canonicalization itself is pass_catalog.c's job, out of scope here);
+ * mirrors the shape predump_catalog emits (pass_catalog.c:166-179). */
+static bool cross_repo_seed_catalog_api(const cross_repo_fixture_t *fixture, const char *project,
+                                        const char *api_qn, bool provides) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return false;
+    }
+    cbm_store_t *store = cbm_store_open_path(path);
+    if (!store) {
+        return false;
+    }
+    bool ok = cbm_store_upsert_project(store, project, fixture->cache) == CBM_STORE_OK;
+
+    char comp_qn[256];
+    snprintf(comp_qn, sizeof(comp_qn), "__component__%s", project);
+    cbm_node_t comp = {.project = project,
+                       .label = "CatalogComponent",
+                       .name = project,
+                       .qualified_name = comp_qn,
+                       .file_path = "catalog-info.yaml",
+                       .properties_json = "{\"source\":\"catalog\"}"};
+    int64_t comp_id = ok ? cbm_store_upsert_node(store, &comp) : 0;
+
+    char full_qn[300];
+    snprintf(full_qn, sizeof(full_qn), "__api__%s", api_qn);
+    cbm_node_t api = {.project = project,
+                      .label = "API",
+                      .name = api_qn,
+                      .qualified_name = full_qn,
+                      .file_path = "catalog-info.yaml",
+                      .properties_json = "{\"source\":\"catalog\"}"};
+    int64_t api_id = comp_id > 0 ? cbm_store_upsert_node(store, &api) : 0;
+
+    cbm_edge_t declares = {.project = project,
+                          .source_id = comp_id,
+                          .target_id = api_id,
+                          .type = provides ? "DECLARES_PROVIDES" : "DECLARES_CONSUMES",
+                          .properties_json = "{\"source\":\"catalog\"}"};
+    ok = ok && comp_id > 0 && api_id > 0 && cbm_store_insert_edge(store, &declares) > 0;
+    cbm_store_close(store);
+    return ok;
+}
+
+/* Seed a CatalogComponent + Resource node in `project` with a DEPENDS_ON
+ * edge. `resource_qn` is the bare canonical name (e.g. "sns/data-sync" or
+ * "registry-pg/data-sync"), mirroring pass_catalog.c's Resource emission. */
+static bool cross_repo_seed_catalog_resource(const cross_repo_fixture_t *fixture,
+                                             const char *project, const char *resource_qn) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return false;
+    }
+    cbm_store_t *store = cbm_store_open_path(path);
+    if (!store) {
+        return false;
+    }
+    bool ok = cbm_store_upsert_project(store, project, fixture->cache) == CBM_STORE_OK;
+
+    char comp_qn[256];
+    snprintf(comp_qn, sizeof(comp_qn), "__component__%s", project);
+    cbm_node_t comp = {.project = project,
+                       .label = "CatalogComponent",
+                       .name = project,
+                       .qualified_name = comp_qn,
+                       .file_path = "catalog-info.yaml",
+                       .properties_json = "{\"source\":\"catalog\"}"};
+    int64_t comp_id = ok ? cbm_store_upsert_node(store, &comp) : 0;
+
+    char full_qn[300];
+    snprintf(full_qn, sizeof(full_qn), "__resource__%s", resource_qn);
+    cbm_node_t resource = {.project = project,
+                          .label = "Resource",
+                          .name = resource_qn,
+                          .qualified_name = full_qn,
+                          .file_path = "catalog-info.yaml",
+                          .properties_json = "{\"source\":\"catalog\"}"};
+    int64_t resource_id = comp_id > 0 ? cbm_store_upsert_node(store, &resource) : 0;
+
+    cbm_edge_t depends = {.project = project,
+                         .source_id = comp_id,
+                         .target_id = resource_id,
+                         .type = "DEPENDS_ON",
+                         .properties_json = "{\"source\":\"catalog\"}"};
+    ok = ok && comp_id > 0 && resource_id > 0 && cbm_store_insert_edge(store, &depends) > 0;
+    cbm_store_close(store);
+    return ok;
+}
+
 TEST(cross_repo_null_target_fails_without_dereference) {
     cross_repo_fixture_t fixture;
     if (!cross_repo_fixture_begin(&fixture) ||
@@ -233,6 +358,58 @@ TEST(cross_repo_wildcard_keeps_projects_containing_internal_tokens) {
     ASSERT_FALSE(result.failed);
     ASSERT_EQ(result.projects_scanned, 4);
     ASSERT_EQ(result.http_edges, 4);
+    PASS();
+}
+
+/* Insert the "<project>::missed" miss-graph shadow row into a project's own
+ * store, exactly as cov_rebuild_shadow_graph does in store.c when a repo has
+ * files that failed full indexing. */
+static bool cross_repo_seed_missed_shadow(const cross_repo_fixture_t *fixture,
+                                          const char *project) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return false;
+    }
+    cbm_store_t *store = cbm_store_open_path(path);
+    if (!store) {
+        return false;
+    }
+    char shadow[300];
+    cbm_store_coverage_shadow_project(shadow, sizeof(shadow), project);
+    bool ok = cbm_store_upsert_project(store, shadow, fixture->cache) == CBM_STORE_OK;
+    cbm_store_close(store);
+    return ok;
+}
+
+/* Regression test: a repo carrying a "::missed" miss-graph shadow row (added
+ * whenever some of its files failed full indexing) must still resolve as an
+ * existing project under wildcard cross-repo target expansion. Before the
+ * fix, cr_store_has_exact_project counted ALL rows in `projects` (primary +
+ * shadow == 2), required count == 1, and so cr_project_exists returned
+ * false for the shadowed target — silently dropping it from
+ * collect_all_projects' ["*"] expansion. */
+TEST(cross_repo_wildcard_keeps_project_with_missed_shadow_row) {
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_http_pair(&fixture, "wildcard-shadow-source",
+                                           "orders_shadowed_service", "/shadow-orders", "a") &&
+                 cross_repo_seed_http_pair(&fixture, "wildcard-shadow-source",
+                                           "orders_plain_service", "/plain-orders", "b") &&
+                 cross_repo_seed_missed_shadow(&fixture, "orders_shadowed_service");
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to seed missed-shadow fixture");
+    }
+
+    const char *targets[] = {"*"};
+    cbm_cross_repo_result_t result = cbm_cross_repo_match("wildcard-shadow-source", targets, 1);
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_FALSE(result.failed);
+    /* Both targets must be scanned and matched — the shadowed one must not
+     * be dropped from resolution. */
+    ASSERT_EQ(result.projects_scanned, 2);
+    ASSERT_EQ(result.http_edges, 2);
     PASS();
 }
 
@@ -469,12 +646,146 @@ TEST(cross_repo_pre_cancel_preserves_existing_cross_edges) {
     PASS();
 }
 
+TEST(cross_repo_declared_api_join) {
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_catalog_api(&fixture, "declared-api-provider",
+                                             "event/data-sync", true) &&
+                 cross_repo_seed_catalog_api(&fixture, "declared-api-consumer",
+                                             "event/data-sync", false);
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to seed declared-api fixture");
+    }
+
+    const char *targets[] = {"declared-api-consumer"};
+    cbm_cross_repo_result_t result =
+        cbm_cross_repo_match("declared-api-provider", targets, 1);
+
+    int provider_edges =
+        cross_repo_count_edges(&fixture, "declared-api-provider", "CROSS_ASYNC_CALLS");
+    int consumer_edges =
+        cross_repo_count_edges(&fixture, "declared-api-consumer", "CROSS_ASYNC_CALLS");
+    bool has_source_catalog = cross_repo_edge_props_contain(
+        &fixture, "declared-api-provider", "CROSS_ASYNC_CALLS", "\"source\":\"catalog\"");
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_FALSE(result.failed);
+    ASSERT_EQ(1, result.declared_api_edges);
+    ASSERT_EQ(1, provider_edges);
+    ASSERT_EQ(1, consumer_edges);
+    ASSERT_TRUE(has_source_catalog);
+    PASS();
+}
+
+/* Cross-repo matching is invoked from a single source project against its
+ * targets — a run sourced from the CONSUMER must still find the edge, even
+ * though the consumer has no DECLARES_PROVIDES of its own to scan forward
+ * from. Requires the match_http_routes-style reverse-direction second call
+ * for match_declared_apis; fails under single-direction wiring. */
+TEST(cross_repo_declared_api_join_from_consumer_side) {
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_catalog_api(&fixture, "declared-api-provider-2",
+                                             "event/data-sync-2", true) &&
+                 cross_repo_seed_catalog_api(&fixture, "declared-api-consumer-2",
+                                             "event/data-sync-2", false);
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to seed consumer-sourced declared-api fixture");
+    }
+
+    /* Sourced from the CONSUMER this time, targeting the provider. */
+    const char *targets[] = {"declared-api-provider-2"};
+    cbm_cross_repo_result_t result =
+        cbm_cross_repo_match("declared-api-consumer-2", targets, 1);
+
+    int provider_edges =
+        cross_repo_count_edges(&fixture, "declared-api-provider-2", "CROSS_ASYNC_CALLS");
+    int consumer_edges =
+        cross_repo_count_edges(&fixture, "declared-api-consumer-2", "CROSS_ASYNC_CALLS");
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_FALSE(result.failed);
+    ASSERT_EQ(1, result.declared_api_edges);
+    ASSERT_EQ(1, provider_edges);
+    ASSERT_EQ(1, consumer_edges);
+    PASS();
+}
+
+TEST(cross_repo_declared_resource_join_channel) {
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_catalog_resource(&fixture, "declared-res-a-src",
+                                                  "sns/data-sync") &&
+                 cross_repo_seed_catalog_resource(&fixture, "declared-res-a-tgt",
+                                                  "sns/data-sync");
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to seed declared-resource (channel) fixture");
+    }
+
+    const char *targets[] = {"declared-res-a-tgt"};
+    cbm_cross_repo_result_t result = cbm_cross_repo_match("declared-res-a-src", targets, 1);
+
+    int channel_edges =
+        cross_repo_count_edges(&fixture, "declared-res-a-src", "CROSS_CHANNEL");
+    int datastore_edges =
+        cross_repo_count_edges(&fixture, "declared-res-a-src", "CROSS_DATASTORE");
+    bool has_source_catalog = cross_repo_edge_props_contain(
+        &fixture, "declared-res-a-src", "CROSS_CHANNEL", "\"source\":\"catalog\"");
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_FALSE(result.failed);
+    ASSERT_EQ(1, result.declared_resource_edges);
+    ASSERT_EQ(1, channel_edges);
+    ASSERT_EQ(0, datastore_edges);
+    ASSERT_TRUE(has_source_catalog);
+    PASS();
+}
+
+TEST(cross_repo_declared_resource_join_datastore) {
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_catalog_resource(&fixture, "declared-res-b-src",
+                                                  "registry-pg/data-sync") &&
+                 cross_repo_seed_catalog_resource(&fixture, "declared-res-b-tgt",
+                                                  "registry-pg/data-sync");
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to seed declared-resource (datastore) fixture");
+    }
+
+    const char *targets[] = {"declared-res-b-tgt"};
+    cbm_cross_repo_result_t result = cbm_cross_repo_match("declared-res-b-src", targets, 1);
+
+    int channel_edges =
+        cross_repo_count_edges(&fixture, "declared-res-b-src", "CROSS_CHANNEL");
+    int datastore_edges =
+        cross_repo_count_edges(&fixture, "declared-res-b-src", "CROSS_DATASTORE");
+    bool has_source_catalog = cross_repo_edge_props_contain(
+        &fixture, "declared-res-b-src", "CROSS_DATASTORE", "\"source\":\"catalog\"");
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_FALSE(result.failed);
+    ASSERT_EQ(1, result.declared_resource_edges);
+    ASSERT_EQ(0, channel_edges);
+    ASSERT_EQ(1, datastore_edges);
+    ASSERT_TRUE(has_source_catalog);
+    PASS();
+}
+
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_null_target_fails_without_dereference);
     RUN_TEST(cross_repo_wildcard_keeps_projects_containing_internal_tokens);
+    RUN_TEST(cross_repo_wildcard_keeps_project_with_missed_shadow_row);
     RUN_TEST(cross_repo_scan_bound_counts_examined_rows_not_matches);
     RUN_TEST(cross_repo_propagates_delete_failure);
     RUN_TEST(cross_repo_failed_bidirectional_insert_is_not_counted);
     RUN_TEST(cross_repo_cancel_mid_run_keeps_completed_target_and_stops_before_later_target);
     RUN_TEST(cross_repo_pre_cancel_preserves_existing_cross_edges);
+    RUN_TEST(cross_repo_declared_api_join);
+    RUN_TEST(cross_repo_declared_api_join_from_consumer_side);
+    RUN_TEST(cross_repo_declared_resource_join_channel);
+    RUN_TEST(cross_repo_declared_resource_join_datastore);
 }

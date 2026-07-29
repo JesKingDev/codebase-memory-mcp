@@ -3026,6 +3026,70 @@ TEST(tool_get_architecture_emits_populated_sections) {
     PASS();
 }
 
+/* Task 4 (catalog ingestion plan): append_cross_repo_summary's cross_types
+ * table must include CROSS_DATASTORE so catalog-sourced resource-join edges
+ * (Task 3) show up in the cross_repo_links summary alongside the other
+ * CROSS_* types. RED on unfixed code: cross_repo_links carries no
+ * "CROSS_DATASTORE" key even though the edge exists in the store. */
+TEST(tool_get_architecture_reports_cross_datastore_summary) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(st);
+
+    const char *proj = "cross-datastore-test";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/cross-datastore-test");
+
+    cbm_node_t caller = {0};
+    caller.project = proj;
+    caller.label = "Function";
+    caller.name = "write_order";
+    caller.qualified_name = "cross-datastore-test.svc.write_order";
+    caller.file_path = "svc.go";
+    caller.start_line = 1;
+    caller.end_line = 2;
+    int64_t caller_id = cbm_store_upsert_node(st, &caller);
+    ASSERT_GT(caller_id, 0);
+
+    cbm_node_t resource = {0};
+    resource.project = proj;
+    resource.label = "Resource";
+    resource.name = "orders-table";
+    resource.qualified_name = "__resource__orders-table";
+    resource.file_path = "catalog.yaml";
+    resource.start_line = 1;
+    resource.end_line = 1;
+    int64_t resource_id = cbm_store_upsert_node(st, &resource);
+    ASSERT_GT(resource_id, 0);
+
+    cbm_edge_t datastore_edge = {0};
+    datastore_edge.project = proj;
+    datastore_edge.source_id = caller_id;
+    datastore_edge.target_id = resource_id;
+    datastore_edge.type = "CROSS_DATASTORE";
+    datastore_edge.properties_json = "{\"source\":\"catalog\"}";
+    ASSERT_GT(cbm_store_insert_edge(st, &datastore_edge), 0);
+
+    char *resp = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"tools/call\","
+             "\"params\":{\"name\":\"get_architecture\","
+             "\"arguments\":{\"project\":\"cross-datastore-test\",\"aspects\":[\"all\"],"
+             "\"format\":\"json\"}}}");
+    ASSERT_NOT_NULL(resp);
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+
+    ASSERT_NOT_NULL(strstr(inner, "\"CROSS_DATASTORE\":1"));
+    ASSERT_NOT_NULL(strstr(inner, "cross_repo_links"));
+
+    free(inner);
+    free(resp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* Distills PR #560 (overview subset): "overview" must expand to a compact
  * subset — every aspect EXCEPT file_tree. Before the fix, "overview" was not
  * registered in either aspect gate (want_aspect in store.c, aspect_wanted in
@@ -4777,6 +4841,172 @@ TEST(tool_cross_repo_dedupes_targets_before_scanning_and_counting) {
     ASSERT_TRUE(counted_once);
     ASSERT_EQ(source_cross_edges, 1);
     ASSERT_EQ(target_cross_edges, 1);
+    PASS();
+}
+
+/* Seeds a CatalogComponent + API node pair (DECLARES_PROVIDES/CONSUMES) plus
+ * a CatalogComponent + Resource node pair (DEPENDS_ON) shared between source
+ * and target, mirroring the shape pass_catalog.c emits from catalog-info.yaml
+ * ingestion. Drives match_declared_apis (-> declared_api_edges, surfaced as
+ * CROSS_ASYNC_CALLS) and match_declared_resources (-> declared_resource_edges,
+ * surfaced as CROSS_DATASTORE/CROSS_CHANNEL) so the result actually carries
+ * catalog-sourced edges instead of only code-fact ones. */
+static bool mcp_cross_repo_seed_catalog_declared_match(const char *cache,
+                                                       const char *source_project,
+                                                       const char *target_project,
+                                                       const char *root_path) {
+    char source_path[CBM_SZ_1K];
+    char target_path[CBM_SZ_1K];
+    snprintf(source_path, sizeof(source_path), "%s/%s.db", cache, source_project);
+    snprintf(target_path, sizeof(target_path), "%s/%s.db", cache, target_project);
+
+    cbm_store_t *source = cbm_store_open_path(source_path);
+    cbm_store_t *target = cbm_store_open_path(target_path);
+    if (!source || !target) {
+        cbm_store_close(source);
+        cbm_store_close(target);
+        return false;
+    }
+
+    bool ok = cbm_store_upsert_project(source, source_project, root_path) == CBM_STORE_OK &&
+              cbm_store_upsert_project(target, target_project, root_path) == CBM_STORE_OK;
+
+    /* Declared API: source provides, target consumes the same API. */
+    char source_comp_qn[256];
+    char target_comp_qn[256];
+    snprintf(source_comp_qn, sizeof(source_comp_qn), "__component__%s", source_project);
+    snprintf(target_comp_qn, sizeof(target_comp_qn), "__component__%s", target_project);
+    cbm_node_t source_comp = {.project = source_project,
+                              .label = "CatalogComponent",
+                              .name = source_project,
+                              .qualified_name = source_comp_qn,
+                              .file_path = "catalog-info.yaml",
+                              .properties_json = "{\"source\":\"catalog\"}"};
+    cbm_node_t target_comp = {.project = target_project,
+                              .label = "CatalogComponent",
+                              .name = target_project,
+                              .qualified_name = target_comp_qn,
+                              .file_path = "catalog-info.yaml",
+                              .properties_json = "{\"source\":\"catalog\"}"};
+    int64_t source_comp_id = ok ? cbm_store_upsert_node(source, &source_comp) : 0;
+    int64_t target_comp_id = ok ? cbm_store_upsert_node(target, &target_comp) : 0;
+
+    cbm_node_t source_api = {.project = source_project,
+                             .label = "API",
+                             .name = "shared-api",
+                             .qualified_name = "__api__shared-api",
+                             .file_path = "catalog-info.yaml",
+                             .properties_json = "{\"source\":\"catalog\"}"};
+    cbm_node_t target_api = {.project = target_project,
+                             .label = "API",
+                             .name = "shared-api",
+                             .qualified_name = "__api__shared-api",
+                             .file_path = "catalog-info.yaml",
+                             .properties_json = "{\"source\":\"catalog\"}"};
+    int64_t source_api_id = source_comp_id > 0 ? cbm_store_upsert_node(source, &source_api) : 0;
+    int64_t target_api_id = target_comp_id > 0 ? cbm_store_upsert_node(target, &target_api) : 0;
+
+    cbm_edge_t provides = {.project = source_project,
+                          .source_id = source_comp_id,
+                          .target_id = source_api_id,
+                          .type = "DECLARES_PROVIDES",
+                          .properties_json = "{\"source\":\"catalog\"}"};
+    cbm_edge_t consumes = {.project = target_project,
+                          .source_id = target_comp_id,
+                          .target_id = target_api_id,
+                          .type = "DECLARES_CONSUMES",
+                          .properties_json = "{\"source\":\"catalog\"}"};
+    ok = ok && source_api_id > 0 && target_api_id > 0 &&
+         cbm_store_insert_edge(source, &provides) > 0 && cbm_store_insert_edge(target, &consumes) > 0;
+
+    /* Declared resource: both source and target depend on the same datastore. */
+    cbm_node_t source_resource = {.project = source_project,
+                                 .label = "Resource",
+                                 .name = "shared-datastore",
+                                 .qualified_name = "__resource__shared-datastore",
+                                 .file_path = "catalog-info.yaml",
+                                 .properties_json = "{\"source\":\"catalog\"}"};
+    cbm_node_t target_resource = {.project = target_project,
+                                 .label = "Resource",
+                                 .name = "shared-datastore",
+                                 .qualified_name = "__resource__shared-datastore",
+                                 .file_path = "catalog-info.yaml",
+                                 .properties_json = "{\"source\":\"catalog\"}"};
+    int64_t source_resource_id =
+        source_comp_id > 0 ? cbm_store_upsert_node(source, &source_resource) : 0;
+    int64_t target_resource_id =
+        target_comp_id > 0 ? cbm_store_upsert_node(target, &target_resource) : 0;
+
+    cbm_edge_t source_depends = {.project = source_project,
+                                .source_id = source_comp_id,
+                                .target_id = source_resource_id,
+                                .type = "DEPENDS_ON",
+                                .properties_json = "{\"source\":\"catalog\"}"};
+    cbm_edge_t target_depends = {.project = target_project,
+                                .source_id = target_comp_id,
+                                .target_id = target_resource_id,
+                                .type = "DEPENDS_ON",
+                                .properties_json = "{\"source\":\"catalog\"}"};
+    ok = ok && source_resource_id > 0 && target_resource_id > 0 &&
+         cbm_store_insert_edge(source, &source_depends) > 0 &&
+         cbm_store_insert_edge(target, &target_depends) > 0;
+
+    cbm_store_close(source);
+    cbm_store_close(target);
+    return ok;
+}
+
+/* Regression for the reporting gap: a cross-repo run that only produces
+ * catalog-declared edges (no code-fact HTTP/async/channel calls) must still
+ * surface them in the index_repository JSON — both as dedicated
+ * declared_api_edges/declared_resource_edges fields and folded into
+ * total_cross_edges. Before the fix, mcp.c's serialization dropped both
+ * counters, so a run that created real CROSS_ASYNC_CALLS/CROSS_DATASTORE
+ * edges in the graph still reported total_cross_edges:0. */
+TEST(tool_cross_repo_reports_declared_edges_in_total) {
+    char cache[256];
+    snprintf(cache, sizeof(cache), "%s/cbm-mcp-cross-declared-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+    char *source_project = cbm_project_name_from_path(cache);
+    ASSERT_NOT_NULL(source_project);
+    const char *target_project = "cross-declared-target";
+    ASSERT_TRUE(
+        mcp_cross_repo_seed_catalog_declared_match(cache, source_project, target_project, cache));
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    ASSERT_TRUE(cbm_mcp_server_set_session_context(srv, cache, NULL));
+
+    char args[CBM_SZ_2K];
+    snprintf(args, sizeof(args),
+             "{\"repo_path\":\"%s\",\"mode\":\"cross-repo-intelligence\","
+             "\"target_projects\":[\"%s\"]}",
+             cache, target_project);
+    char *resp = cbm_mcp_handle_tool(srv, "index_repository", args);
+    bool succeeded = resp && !response_contains_json_fragment(resp, "\"isError\":true");
+    bool declared_api_reported = response_contains_json_fragment(resp, "\"declared_api_edges\":1");
+    bool declared_resource_reported =
+        response_contains_json_fragment(resp, "\"declared_resource_edges\":1");
+    bool total_includes_declared = response_contains_json_fragment(resp, "\"total_cross_edges\":2");
+
+    free(resp);
+    cbm_mcp_server_free(srv);
+    cleanup_project_db(cache, source_project);
+    cleanup_project_db(cache, target_project);
+    free(source_project);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    cbm_rmdir(cache);
+
+    ASSERT_TRUE(succeeded);
+    ASSERT_TRUE(declared_api_reported);
+    ASSERT_TRUE(declared_resource_reported);
+    ASSERT_TRUE(total_includes_declared);
     PASS();
 }
 
@@ -9395,6 +9625,7 @@ SUITE(mcp) {
     RUN_TEST(tool_delete_project_not_found);
     RUN_TEST(tool_get_architecture_empty);
     RUN_TEST(tool_get_architecture_emits_populated_sections);
+    RUN_TEST(tool_get_architecture_reports_cross_datastore_summary);
     RUN_TEST(tool_get_architecture_overview_compact_subset_pr560);
     RUN_TEST(tool_get_architecture_rejects_unknown_aspect_pr560);
     RUN_TEST(tool_get_architecture_accepts_project_name_alias_issue640);
@@ -9515,6 +9746,7 @@ SUITE(mcp_mutation_guard) {
     RUN_TEST(tool_cross_repo_checks_cancellation_after_acquiring_leases);
     RUN_TEST(tool_cross_repo_missing_inputs_fail_without_creating_ghost_databases);
     RUN_TEST(tool_cross_repo_dedupes_targets_before_scanning_and_counting);
+    RUN_TEST(tool_cross_repo_reports_declared_edges_in_total);
     RUN_TEST(tool_cross_repo_honors_source_name_override);
     RUN_TEST(tool_corrupt_store_cleanup_guard_is_balanced_and_not_nested);
     RUN_TEST(tool_corrupt_store_cleanup_guard_denial_preserves_db_and_wal);
