@@ -361,6 +361,58 @@ TEST(cross_repo_wildcard_keeps_projects_containing_internal_tokens) {
     PASS();
 }
 
+/* Insert the "<project>::missed" miss-graph shadow row into a project's own
+ * store, exactly as cov_rebuild_shadow_graph does in store.c when a repo has
+ * files that failed full indexing. */
+static bool cross_repo_seed_missed_shadow(const cross_repo_fixture_t *fixture,
+                                          const char *project) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return false;
+    }
+    cbm_store_t *store = cbm_store_open_path(path);
+    if (!store) {
+        return false;
+    }
+    char shadow[300];
+    cbm_store_coverage_shadow_project(shadow, sizeof(shadow), project);
+    bool ok = cbm_store_upsert_project(store, shadow, fixture->cache) == CBM_STORE_OK;
+    cbm_store_close(store);
+    return ok;
+}
+
+/* Regression test: a repo carrying a "::missed" miss-graph shadow row (added
+ * whenever some of its files failed full indexing) must still resolve as an
+ * existing project under wildcard cross-repo target expansion. Before the
+ * fix, cr_store_has_exact_project counted ALL rows in `projects` (primary +
+ * shadow == 2), required count == 1, and so cr_project_exists returned
+ * false for the shadowed target — silently dropping it from
+ * collect_all_projects' ["*"] expansion. */
+TEST(cross_repo_wildcard_keeps_project_with_missed_shadow_row) {
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_http_pair(&fixture, "wildcard-shadow-source",
+                                           "orders_shadowed_service", "/shadow-orders", "a") &&
+                 cross_repo_seed_http_pair(&fixture, "wildcard-shadow-source",
+                                           "orders_plain_service", "/plain-orders", "b") &&
+                 cross_repo_seed_missed_shadow(&fixture, "orders_shadowed_service");
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to seed missed-shadow fixture");
+    }
+
+    const char *targets[] = {"*"};
+    cbm_cross_repo_result_t result = cbm_cross_repo_match("wildcard-shadow-source", targets, 1);
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_FALSE(result.failed);
+    /* Both targets must be scanned and matched — the shadowed one must not
+     * be dropped from resolution. */
+    ASSERT_EQ(result.projects_scanned, 2);
+    ASSERT_EQ(result.http_edges, 2);
+    PASS();
+}
+
 static bool cross_repo_seed_bounded_scan(const cross_repo_fixture_t *fixture,
                                          const char *source_project, const char *target_project) {
     enum { TEST_SCAN_ROWS = 4097 };
@@ -726,6 +778,7 @@ TEST(cross_repo_declared_resource_join_datastore) {
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_null_target_fails_without_dereference);
     RUN_TEST(cross_repo_wildcard_keeps_projects_containing_internal_tokens);
+    RUN_TEST(cross_repo_wildcard_keeps_project_with_missed_shadow_row);
     RUN_TEST(cross_repo_scan_bound_counts_examined_rows_not_matches);
     RUN_TEST(cross_repo_propagates_delete_failure);
     RUN_TEST(cross_repo_failed_bidirectional_insert_is_not_counted);

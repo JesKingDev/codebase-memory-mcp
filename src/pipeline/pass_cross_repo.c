@@ -123,9 +123,25 @@ static int cr_project_compare(const void *left, const void *right) {
 static bool cr_store_has_exact_project(cbm_store_t *store, const char *project) {
     cbm_project_t *projects = NULL;
     int count = 0;
-    bool matches = store && cbm_store_check_integrity(store) &&
-                   cbm_store_list_projects(store, &projects, &count) == CBM_STORE_OK &&
-                   count == 1 && projects[0].name && strcmp(projects[0].name, project) == 0;
+    bool matches = false;
+    if (store && cbm_store_check_integrity(store) &&
+        cbm_store_list_projects(store, &projects, &count) == CBM_STORE_OK) {
+        /* Ignore internal shadow projects ("<name>::missed" miss-graph rows):
+         * they share the db with the primary project and must not make it
+         * unresolvable — requiring count == 1 over ALL rows made every
+         * project with a miss graph vanish from cross-repo resolution,
+         * same root cause as #1044 in mcp.c. */
+        int primary = -1;
+        int primary_count = 0;
+        for (int i = 0; i < count; i++) {
+            if (projects[i].name && projects[i].name[0] && !strstr(projects[i].name, "::")) {
+                primary = i;
+                primary_count++;
+            }
+        }
+        matches = primary_count == 1 && projects[primary].name &&
+                  strcmp(projects[primary].name, project) == 0;
+    }
     cbm_store_free_projects(projects, count);
     return matches;
 }
